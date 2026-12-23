@@ -79,6 +79,7 @@ function Read-AiwConfigDocument {
     return [pscustomobject]@{
         path = $resolvedPath
         document = $document
+        configDigest = Get-AiwDigest -Text $text
         rawErrors = @($rawValidation.errors)
     }
 }
@@ -1198,7 +1199,7 @@ function Resolve-AiwWorkerExecutablePath {
             'antigravity/v1' { 'agy' }
             'minimax-cli/v1' { 'mmx' }
         }
-        $command = Get-Command $commandName -ErrorAction SilentlyContinue | Select-Object -First 1
+        $command = Get-Command $commandName -CommandType Application, ExternalScript -ErrorAction SilentlyContinue | Select-Object -First 1
         $resolved = if ($null -eq $command) { $null } else { [string]$command.Source }
     }
     if ([string]::IsNullOrWhiteSpace($resolved) -or
@@ -1227,7 +1228,7 @@ function Find-AiwDiscoveredExecutablePath {
         'minimax-cli/v1' { 'mmx' }
         default { return $null }
     }
-    $command = Get-Command $commandName -ErrorAction SilentlyContinue | Select-Object -First 1
+    $command = Get-Command $commandName -CommandType Application, ExternalScript -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -eq $command -or [string]::IsNullOrWhiteSpace([string]$command.Source) -or
         -not (Test-Path -LiteralPath $command.Source -PathType Leaf)) {
         return $null
@@ -1300,6 +1301,7 @@ function New-AiwDiscoveredConfigDocument {
     return [pscustomobject]@{
         path = $null
         configDirectory = [Environment]::CurrentDirectory
+        configDigest = $null
         document = ((ConvertTo-Json -InputObject $document -Depth 20) | ConvertFrom-Json)
         rawErrors = @()
         inventory = @($inventory)
@@ -1333,7 +1335,8 @@ function New-AiwInventoryResult {
         }
     }
 
-    $validation = New-AiwConfigValidationResult -Path $ConfigPath
+    $loaded = $null
+    $validation = New-AiwConfigValidationResult -Path $ConfigPath -ValidatedConfig ([ref]$loaded)
     if (-not $validation.ok) {
         return [pscustomobject]@{
             schemaVersion = 2
@@ -1372,7 +1375,6 @@ function New-AiwInventoryResult {
         }
     }
 
-    $loaded = Read-AiwConfigDocument -Path $ConfigPath
     $configDirectory = Split-Path -Parent $loaded.path
     $workers = @()
     foreach ($property in $loaded.document.workers.PSObject.Properties) {
@@ -1603,6 +1605,118 @@ function New-AiwRunPreflightFailure {
     }
 }
 
+function Get-AiwDigest {
+    param([Parameter(Mandatory)][string]$Text)
+
+    $algorithm = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $algorithm.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Text))
+        return [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $algorithm.Dispose()
+    }
+}
+
+function New-AiwDispatchPlan {
+    param(
+        [Parameter(Mandatory)][object]$Request,
+        [Parameter(Mandatory)][object]$Loaded
+    )
+
+    # Freeze the candidate order and all resolved bindings before any child
+    # runs. A later failure cannot select a newly inserted worker.
+    $excluded = @()
+    $stages = @()
+    $candidates = @()
+    $bindings = @()
+    $skipped = @()
+    $blockedBy = $null
+    $stopReason = $null
+    do {
+        $next = New-AiwCandidatePlan -Request $Request -Loaded $Loaded -ExcludedWorkers $excluded
+        foreach ($skip in $next.skipped) {
+            $skipped += $skip
+            $excluded += $skip.worker
+        }
+        if (-not $next.ok) {
+            if ($stages.Count -eq 0) { return $next }
+            $blockedBy = $next.error.code
+            $stopReason = if ($blockedBy -eq 'NO_RUNNABLE_WORKER') { 'exhausted' } else { 'preflight_failed' }
+            break
+        }
+        $stages += $next
+        $excluded += $next.selection.worker
+        $adapter = Get-AiwAdapterDescriptor -Id $next.selection.adapter
+        $candidates += [pscustomobject]@{
+            worker = $next.selection.worker
+            adapter = $adapter.id
+            model = $next.selection.model
+            promptTransport = $adapter.promptTransport
+        }
+        # Keep paths and reviewed adapter arguments private. Omit stdin and
+        # artifact text so this ID can be computed without a work order.
+        $bindings += [ordered]@{
+            filePath = $next.plan.filePath
+            arguments = $next.plan.arguments
+            environmentOverlay = $next.plan.environmentOverlay
+        }
+        $policy = $next.fallbackPolicy
+        $stopReason = if ($Request.mode -eq 'write') {
+            'write_mode'
+        } elseif ($Request.noFallback) {
+            'no_fallback'
+        } elseif ($policy.selectorKind -eq 'worker') {
+            'direct_worker'
+        } elseif ($stages.Count -ge $policy.maxAttempts) {
+            'attempt_limit'
+        } elseif ($policy.on.Count -eq 0) {
+            'no_failure_kinds'
+        }
+    } while ($null -eq $stopReason)
+
+    $first = $stages[0]
+    $preview = [pscustomobject]@{
+        schemaVersion = 2
+        productVersion = $Request.productVersion
+        ok = $true
+        command = 'plan'
+        exitCode = 0
+        planId = $null
+        request = $first.request
+        selection = $first.selection
+        resolvedRoute = $first.resolvedRoute
+        timeoutSeconds = $Request.timeoutSeconds
+        candidates = $candidates
+        skipped = $skipped
+        fallback = [pscustomobject]@{
+            configuredMaxAttempts = $policy.maxAttempts
+            maxAttempts = $stages.Count
+            on = @($policy.on | Where-Object { $stages.Count -gt 1 })
+            stopReason = $stopReason
+            blockedBy = $blockedBy
+        }
+        attempts = @()
+        error = $null
+        diagnostics = $null
+        warnings = @()
+    }
+    $identity = [ordered]@{
+        version = 1
+        configDigest = $Loaded.configDigest
+        workingDirectory = $Request.workingDirectory
+        noFallback = $Request.noFallback
+        preview = $preview
+        bindings = $bindings
+    }
+    $preview.planId = Get-AiwDigest -Text (ConvertTo-Json -InputObject $identity -Depth 20 -Compress)
+    # Only preview is publishable. Private stages carry the work order.
+    return [pscustomobject]@{
+        ok = $true
+        preview = $preview
+        stages = $stages
+    }
+}
+
 function New-AiwRunPlan {
     param([Parameter(Mandatory)][object]$Request)
 
@@ -1611,7 +1725,8 @@ function New-AiwRunPlan {
     if ($usingDiscovery) {
         $loaded = New-AiwDiscoveredConfigDocument
     } else {
-        $validation = New-AiwConfigValidationResult -Path $configuredPath
+        $loaded = $null
+        $validation = New-AiwConfigValidationResult -Path $configuredPath -ValidatedConfig ([ref]$loaded)
         if (-not $validation.ok) {
             $failure = New-AiwRunPreflightFailure `
                 -Request $Request `
@@ -1628,8 +1743,24 @@ function New-AiwRunPlan {
                 -FailureKind 'config_invalid' `
                 -Message 'Schema v1 requires an explicit v2 migration before the generic run command can use it.'
         }
-        $loaded = Read-AiwConfigDocument -Path $configuredPath
     }
+    if ($Request.command -eq 'dispatch.plan') {
+        return New-AiwDispatchPlan -Request $Request -Loaded $loaded
+    }
+    $excluded = $Request.PSObject.Properties['excludedWorkers']
+    if ($null -ne $excluded) {
+        return New-AiwCandidatePlan -Request $Request -Loaded $loaded -ExcludedWorkers $excluded.Value
+    }
+    return New-AiwCandidatePlan -Request $Request -Loaded $loaded
+}
+
+function New-AiwCandidatePlan {
+    param(
+        [Parameter(Mandatory)][object]$Request,
+        [Parameter(Mandatory)][object]$Loaded,
+        [string[]]$ExcludedWorkers = @()
+    )
+
     $loadedConfigDirectory = if ([string]::IsNullOrWhiteSpace([string]$loaded.path)) {
         [string]$loaded.configDirectory
     } else {
@@ -1736,14 +1867,6 @@ function New-AiwRunPlan {
             }
         }
     }
-    $excludedWorkersProperty = $Request.PSObject.Properties['excludedWorkers']
-    $excludedWorkers = if ($null -eq $excludedWorkersProperty -or
-        $null -eq $excludedWorkersProperty.Value) {
-        @()
-    } else {
-        @($excludedWorkersProperty.Value)
-    }
-
     $requiredCapabilities = @('text.reason') + @($Request.requiredCapabilities) + @($routeCapabilities)
     if ([string]$Request.mode -eq 'write') {
         $requiredCapabilities += 'workspace.write'
@@ -1776,14 +1899,13 @@ function New-AiwRunPlan {
         } else {
             @($configuredCapabilitiesProperty.Value)
         }
-        $missingCapability = $false
+        $missingCapabilities = @()
         foreach ($capability in $requiredCapabilities) {
             if ($effectiveCapabilities -notcontains $capability) {
-                $missingCapability = $true
-                break
+                $missingCapabilities += $capability
             }
         }
-        if ($missingCapability) {
+        if ($missingCapabilities.Count -gt 0) {
             if (-not [string]::IsNullOrWhiteSpace($selectedWorkerId)) {
                 return New-AiwRunPreflightFailure `
                     -Request $Request `
@@ -1791,7 +1913,11 @@ function New-AiwRunPlan {
                     -FailureKind 'capability_denied' `
                     -Message 'Selected worker does not provide all required capabilities.'
             }
-            $skipped += [pscustomobject]@{ worker = [string]$candidateWorkerId; reason = 'capability_denied' }
+            $skipped += [pscustomobject]@{
+                worker = [string]$candidateWorkerId
+                reason = 'capability_denied'
+                missingCapabilities = $missingCapabilities
+            }
             continue
         }
         try {
@@ -2000,6 +2126,7 @@ function New-AiwRunPlan {
             adapter = $adapter.id
             model = $model
         }
+        resolvedRoute = if ([string]::IsNullOrWhiteSpace($selectedRouteId)) { $null } else { $selectedRouteId }
         fallbackPolicy = [pscustomobject]@{
             selectorKind = $selectorKind
             maxAttempts = $fallbackMaxAttempts
@@ -2024,7 +2151,8 @@ function New-AiwRunPlan {
 function New-AiwConfigValidationResult {
     param(
         [Parameter(Mandatory)]
-        [string]$Path
+        [string]$Path,
+        [ref]$ValidatedConfig
     )
 
     try {
@@ -2165,6 +2293,9 @@ function New-AiwConfigValidationResult {
         }
     }
 
+    if ($null -ne $ValidatedConfig) {
+        $ValidatedConfig.Value = $loaded
+    }
     return [pscustomobject]@{
         schemaVersion = 2
         ok = $true
@@ -2554,6 +2685,9 @@ function Invoke-AiwCore {
             return Invoke-AiwConfigMigration `
                 -SourcePath ([string]$sourceProperty.Value) `
                 -DestinationPath $destination
+        }
+        'dispatch.plan' {
+            return New-AiwRunPlan -Request $Request
         }
         'run.plan' {
             return New-AiwRunPlan -Request $Request

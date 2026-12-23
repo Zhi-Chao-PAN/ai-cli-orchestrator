@@ -18,6 +18,7 @@ jobs:
       - name: Run regression and installer lifecycle suites
         shell: powershell
         run: |
+          ./tests/dispatch-plan.tests.ps1
           ./tests/ai-workers.tests.ps1
           ./tests/install-lifecycle.tests.ps1
       - name: Check tracked text files for credential-like literals
@@ -41,6 +42,7 @@ jobs:
       - name: Run regression and installer lifecycle suites
         shell: pwsh
         run: |
+          ./tests/dispatch-plan.tests.ps1
           ./tests/ai-workers.tests.ps1
           ./tests/install-lifecycle.tests.ps1
       - name: Check tracked text files for credential-like literals

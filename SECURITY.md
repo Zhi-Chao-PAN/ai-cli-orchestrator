@@ -140,6 +140,19 @@ selected unavailable profile fails before launch with `PROFILE_DIRECTORY_INVALID
 routes must explicitly request workspace access. Write always requires the
 caller's explicit `-Mode write`.
 
+Public `plan` projects only routing evidence. Never serialize or store an
+internal `dispatch.plan` or `run.plan` response. These objects hold private
+bindings and may contain the entire work order. A plan ID is a change detector.
+It grants no permissions and cannot authenticate a binary, native profile,
+provider or work order. Treat model and worker names as shareable metadata
+only after review.
+
+Each run freezes the bounded candidate list from one validated configuration.
+A child editing the configuration file cannot introduce a different fallback.
+The next launch checks the pinned executable, workspace and configured
+profile directories again. A local replacement at the same path remains
+inside the trusted local boundary.
+
 Profiles may statically skip unavailable or capability-ineligible workers.
 After a process starts:
 

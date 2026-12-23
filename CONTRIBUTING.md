@@ -125,6 +125,7 @@ generated v2 document. Upgrades preserve existing v1 and v2 user config.
 Run the public suite under both Windows PowerShell 5.1 and PowerShell 7:
 
 ~~~powershell
+.\tests\dispatch-plan.tests.ps1
 .\tests\ai-workers.tests.ps1
 .\ai-workers.ps1 catalog -Json
 .\ai-workers.ps1 config -Action validate -ConfigPath .\config.example.json -Json

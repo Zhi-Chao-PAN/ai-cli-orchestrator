@@ -115,14 +115,38 @@ workers with no default selection. See the
 [profile guide](https://github.com/Zhi-Chao-PAN/ai-cli-orchestrator/blob/main/examples/profiles/README.md)
 before combining them.
 
-### 3. Dispatch a bounded work order
+### 3. Preview routing offline
+
+Choose a configured route from the status output and replace `<route-id>`.
+Use `-Profile` or `-Worker` instead when that is your intended selector.
+`plan` checks local policy, launcher paths and configured profile directories
+without accepting a prompt, creating a work-order file or starting a worker.
+Omit `-Json` for a terminal summary.
+
+~~~powershell
+& $aiwPath status -OutputSchema 2 -Json
+$route = '<route-id>'
+$preview = & $aiwPath plan -Route $route -ConfigPath $configPath `
+  -Mode read -WorkingDirectory $repoRoot -Json | ConvertFrom-Json
+if (-not $preview.ok) { throw $preview.error.code }
+$preview.candidates | Format-Table
+$preview.skipped | Format-Table
+$preview.fallback
+~~~
+
+Review the candidate order, skipped workers and effective attempt count.
+For example, a worker missing `workspace.read` appears in `skipped` with
+`reason = capability_denied`. A missing required native profile blocks the
+chain. A successful preview establishes no live login or available quota.
+
+### 4. Dispatch a bounded work order
 
 Use a UTF-8 prompt file for every non-trivial task. The repository includes a
 [work-order template](WORK_ORDER_TEMPLATE.md) for scope, forbidden changes,
 and acceptance commands.
 
-Copy the template outside the repository, edit it, inspect the configured
-worker IDs, then replace `<worker-id>` in the final command:
+Copy the template outside the repository and edit it. After reviewing the
+preview, pass its identifier to check for routing changes before launch.
 
 ~~~powershell
 $repoRoot = (Resolve-Path '.').Path
@@ -134,9 +158,19 @@ if (Test-Path -LiteralPath $promptPath) {
 Copy-Item (Join-Path $repoRoot 'WORK_ORDER_TEMPLATE.md') $promptPath
 notepad.exe $promptPath
 
-& $aiwPath status -OutputSchema 2 -Json
-& $aiwPath run -Worker '<worker-id>' -PromptFile $promptPath -Mode read -WorkingDirectory $repoRoot -Json
+& $aiwPath run -Route $route -ConfigPath $configPath -PromptFile $promptPath `
+  -Mode read -WorkingDirectory $repoRoot -ExpectedPlanId $preview.planId -Json
 ~~~
+
+`-ExpectedPlanId` is optional. A changed plan returns `PLAN_CHANGED` with
+exit code 2 and zero attempts. Review a fresh preview before trying again.
+The identifier covers the configuration text, effective bindings, workspace
+and routing options. It excludes the work order, executable contents and
+profile contents. Keep the same PowerShell host and options for both calls.
+
+A run uses one validated configuration snapshot. Check `attempts`,
+`fallback.stopReason` and `selection` to see what actually ran. An unavailable
+backup stops recovery. Inspect partial writes before starting another worker.
 
 Every call selects exactly one worker, profile, or route. The
 [profile guide](https://github.com/Zhi-Chao-PAN/ai-cli-orchestrator/blob/main/examples/profiles/README.md)
@@ -281,6 +315,7 @@ copied into the installed application directory:
 
 ~~~powershell
 # Deterministic regression and installer lifecycle suites
+.\tests\dispatch-plan.tests.ps1
 .\tests\ai-workers.tests.ps1
 .\tests\install-lifecycle.tests.ps1
 

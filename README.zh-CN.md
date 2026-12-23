@@ -107,14 +107,36 @@ $configPath = Join-Path $env:USERPROFILE '.aiw\config.json'
 但不设置默认选择。组合它们前请阅读
 [profile 指南](https://github.com/Zhi-Chao-PAN/ai-cli-orchestrator/blob/main/examples/profiles/README.md)。
 
-### 3. 派发有边界的工作单
+### 3. 离线预演路由
+
+从 `status` 结果中选一个已配置的路由，替换 `<route-id>`。如果想指定
+profile 或 worker，可以改用 `-Profile` 或 `-Worker`。`plan` 会检查本地
+策略、启动器路径和已配置的原生 profile 目录，不接收提示词、不生成工作单
+文件，也不会启动 worker。去掉 `-Json` 即可查看终端摘要。
+
+~~~powershell
+& $aiwPath status -OutputSchema 2 -Json
+$route = '<route-id>'
+$preview = & $aiwPath plan -Route $route -ConfigPath $configPath `
+  -Mode read -WorkingDirectory $repoRoot -Json | ConvertFrom-Json
+if (-not $preview.ok) { throw $preview.error.code }
+$preview.candidates | Format-Table
+$preview.skipped | Format-Table
+$preview.fallback
+~~~
+
+先核对候选顺序、跳过原因和实际可尝试次数。例如，缺少 `workspace.read`
+的 worker 会在 `skipped` 中标记为 `capability_denied`。若某个候选所需的
+原生 profile 目录缺失，候选链会在该处停止。预演成功无法证明已登录或有额度。
+
+### 4. 派发有边界的工作单
 
 所有非简单或多行任务都应使用 UTF-8 prompt 文件。仓库提供了
 [工作单模板](WORK_ORDER_TEMPLATE.md)，用于明确目标、允许范围、禁止项和
 验收命令。
 
-把模板复制到仓库之外，编辑工作单，检查已配置的 worker ID，然后在最后一条
-命令中替换 `<worker-id>`：
+把模板复制到仓库之外并编辑工作单。确认预演结果后，在派发时带上预演标识，
+检查启动前的路由选择是否发生变化。
 
 ~~~powershell
 $repoRoot = (Resolve-Path '.').Path
@@ -126,9 +148,18 @@ if (Test-Path -LiteralPath $promptPath) {
 Copy-Item (Join-Path $repoRoot 'WORK_ORDER_TEMPLATE.md') $promptPath
 notepad.exe $promptPath
 
-& $aiwPath status -OutputSchema 2 -Json
-& $aiwPath run -Worker '<worker-id>' -PromptFile $promptPath -Mode read -WorkingDirectory $repoRoot -Json
+& $aiwPath run -Route $route -ConfigPath $configPath -PromptFile $promptPath `
+  -Mode read -WorkingDirectory $repoRoot -ExpectedPlanId $preview.planId -Json
 ~~~
+
+`-ExpectedPlanId` 为可选参数。预演结果变更时，命令会返回 `PLAN_CHANGED`
+和退出码 2，尝试次数为零。重新预演并核对变化后再决定是否运行。标识覆盖
+配置文本、实际解析的启动参数与路径、工作目录和路由选项，不包含工作单、
+可执行文件内容或原生 profile 内容。两次调用请使用相同的 PowerShell 和选项。
+
+一次运行只使用一份已验证的配置快照。可通过 `attempts`、`fallback.stopReason`
+和 `selection` 核对实际执行及停止原因。备用程序变得不可用时会停止切换。
+写入中断后，先检查已有改动再派发新任务。
 
 每次调用只能选择一个 worker、profile 或 route。第一个 worker 验证健康后，
 可参考
@@ -265,6 +296,7 @@ aiw config -Action migrate `
 
 ~~~powershell
 # 确定性回归测试与安装生命周期测试
+.\tests\dispatch-plan.tests.ps1
 .\tests\ai-workers.tests.ps1
 .\tests\install-lifecycle.tests.ps1
 

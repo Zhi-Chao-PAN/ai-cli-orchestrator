@@ -109,6 +109,14 @@ AIW can terminate descendants and return structured timeout evidence.
 
 ## Dispatch commands
 
+Use `plan` with the exact selection, capability, mode, config, workspace and
+timeout flags you intend to use. Omit all prompt flags. Review the primary,
+candidate list, skips and effective fallback policy. When binding a reviewed
+plan to execution, add `-ExpectedPlanId` with its `planId` to `run`. Stop on
+`PLAN_CHANGED` and review the differences before another attempt. The plan
+does not approve writes or verify the work order. Inspect `attempts` and
+`fallback.stopReason` after execution.
+
 Use the stable v2 interface and JSON output:
 
 ~~~powershell

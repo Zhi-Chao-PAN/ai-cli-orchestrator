@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('status', 'doctor', 'ark', 'agent', 'google', 'minimax', 'quota', 'catalog', 'config', 'run')]
+    [ValidateSet('status', 'doctor', 'ark', 'agent', 'google', 'minimax', 'quota', 'catalog', 'config', 'plan', 'run')]
     [string]$Command = 'status',
 
     [Parameter(Position = 1)]
@@ -41,6 +41,8 @@ param(
     [int]$TimeoutSeconds = 600,
 
     [switch]$NoFallback,
+
+    [string]$ExpectedPlanId,
 
     [ValidateSet(1, 2)]
     [int]$OutputSchema = 1,
@@ -145,10 +147,10 @@ function Resolve-AiwConfigPath {
 
 function Resolve-AiwCoreConfigPath {
     if (-not [string]::IsNullOrWhiteSpace($ConfigPath)) {
-        return [System.IO.Path]::GetFullPath($ConfigPath)
+        return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ConfigPath)
     }
     if (-not [string]::IsNullOrWhiteSpace($env:AIW_CONFIG_PATH)) {
-        return [System.IO.Path]::GetFullPath($env:AIW_CONFIG_PATH)
+        return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:AIW_CONFIG_PATH)
     }
 
     $candidate = Join-Path $env:USERPROFILE '.aiw\config.json'
@@ -404,6 +406,24 @@ function Convert-OutputValue {
     } catch {
         return $Text
     }
+}
+
+function Convert-AiwRunOutput {
+    param([string]$Text)
+
+    # Preserve the array boundary even for zero or one result. PowerShell 7
+    # enumerates arrays by default, unlike Windows PowerShell 5.1.
+    if ($Text.TrimStart().StartsWith('[')) {
+        try {
+            if ($PSVersionTable.PSVersion.Major -ge 7) {
+                return ,(ConvertFrom-Json -InputObject $Text -NoEnumerate)
+            }
+            return ,(ConvertFrom-Json -InputObject $Text)
+        } catch {
+            return $Text
+        }
+    }
+    return Convert-OutputValue -Text $Text
 }
 
 function Get-SanitizedDiagnostics {
@@ -1966,11 +1986,13 @@ function Remove-AiwTemporaryDirectory {
     if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
         return
     }
-    $temporaryRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath()).TrimEnd('\')
-    $resolvedPath = (Resolve-Path -LiteralPath $Path).Path.TrimEnd('\')
-    $prefix = $temporaryRoot + '\'
-    $leaf = Split-Path -Leaf $resolvedPath
-    if (-not $resolvedPath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) -or
+    $separator = [System.IO.Path]::DirectorySeparatorChar
+    $temporaryRoot = (Resolve-Path -LiteralPath ([System.IO.Path]::GetTempPath())).ProviderPath.TrimEnd($separator)
+    $resolvedPath = (Resolve-Path -LiteralPath $Path).ProviderPath.TrimEnd($separator)
+    $parent = [System.IO.Path]::GetDirectoryName($resolvedPath)
+    $leaf = [System.IO.Path]::GetFileName($resolvedPath)
+    $comparison = if ($separator -eq '\') { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    if (-not [string]::Equals($parent, $temporaryRoot, $comparison) -or
         $leaf -notmatch '^aiw-(google|minimax)-[0-9a-f]{32}$') {
         throw ('Refusing to delete a non-AIW temporary directory: {0}' -f $resolvedPath)
     }
@@ -2278,7 +2300,7 @@ function Invoke-AiwPlannedWorker {
     return $result
 }
 
-function Test-AiwFallbackAllowed {
+function Get-AiwFallbackStopReason {
     param(
         [Parameter(Mandatory)][object]$Policy,
         [Parameter(Mandatory)][object]$Request,
@@ -2288,13 +2310,11 @@ function Test-AiwFallbackAllowed {
         [Parameter(Mandatory)][int64]$RemainingMilliseconds
     )
 
-    if ($Policy.selectorKind -eq 'worker' -or
-        [bool]$Request.noFallback -or
-        [string]$Request.mode -eq 'write' -or
-        $AttemptCount -ge [int]$Policy.maxAttempts -or
-        $RemainingMilliseconds -le 0) {
-        return $false
-    }
+    if ($RemainingMilliseconds -le 0) { return 'deadline' }
+    if ($Request.mode -eq 'write') { return 'write_mode' }
+    if ($Request.noFallback) { return 'no_fallback' }
+    if ($Policy.selectorKind -eq 'worker') { return 'direct_worker' }
+    if ($AttemptCount -ge $Policy.maxAttempts) { return 'attempt_limit' }
     if (@(
         'permission_denied',
         'config_invalid',
@@ -2306,15 +2326,192 @@ function Test-AiwFallbackAllowed {
         'stream_drain_timeout',
         'output_limit'
     ) -contains $FailureKind) {
-        return $false
+        return 'failure_forbidden'
     }
     if ($FailureKind -eq 'timeout' -and -not [bool](Get-AiwProperty `
         -Object $NativeResult `
         -Name 'TreeTerminationConfirmed' `
         -DefaultValue $false)) {
+        return 'termination_unconfirmed'
+    }
+    if (@($Policy.on) -notcontains $FailureKind) { return 'failure_not_allowed' }
+    return $null
+}
+
+function Test-AiwStageAvailable {
+    param([Parameter(Mandatory)][object]$Plan)
+
+    # The validated policy and paths are pinned. Check the filesystem again
+    # immediately before a fallback, without looking up a different launcher.
+    try {
+        if (-not (Test-Path -LiteralPath $Plan.filePath -PathType Leaf) -or
+            -not (Test-Path -LiteralPath $Plan.workingDirectory -PathType Container)) {
+            return $false
+        }
+        foreach ($name in @('CLAUDE_CONFIG_DIR', 'MMX_CONFIG_DIR')) {
+            $directory = $Plan.environmentOverlay.PSObject.Properties[$name]
+            if ($null -ne $directory -and
+                -not (Test-Path -LiteralPath $directory.Value -PathType Container)) {
+                return $false
+            }
+        }
+        return $true
+    } catch {
         return $false
     }
-    return @($Policy.on) -contains $FailureKind
+}
+
+function Invoke-AiwDispatch {
+    param(
+        [Parameter(Mandatory)][object]$Dispatch,
+        [Parameter(Mandatory)][object]$Request,
+        [Parameter(Mandatory)][object]$RunStopwatch
+    )
+
+    $preview = $Dispatch.preview
+    $timeoutSeconds = [int]$Request.timeoutSeconds
+    $totalTimeoutMilliseconds = [int64]$timeoutSeconds * 1000
+    $attempts = @()
+    $currentCoreResult = $Dispatch.stages[0]
+    $nativeResult = $null
+    $failureKind = $null
+    $stopReason = $null
+    $blockedBy = $null
+    while ($attempts.Count -lt $Dispatch.stages.Count) {
+        $stage = $Dispatch.stages[$attempts.Count]
+        if ($attempts.Count -gt 0 -and -not (Test-AiwStageAvailable -Plan $stage.plan)) {
+            $stopReason = 'candidate_unavailable'
+            break
+        }
+        $remainingMilliseconds = $totalTimeoutMilliseconds - $RunStopwatch.ElapsedMilliseconds
+        if ($remainingMilliseconds -le 0) {
+            $stopReason = 'deadline'
+            break
+        }
+        $currentCoreResult = $stage
+        $boundedRemainingMilliseconds = [int][Math]::Min(
+            [int]::MaxValue,
+            $remainingMilliseconds
+        )
+        $nativeResult = Invoke-AiwPlannedWorker `
+            -Plan $currentCoreResult.plan `
+            -TimeoutSeconds $TimeoutSeconds `
+            -TimeoutMilliseconds $boundedRemainingMilliseconds
+        $failureKind = Get-WorkerFailureKind -Result $nativeResult
+        $attempts += [pscustomobject]@{
+            worker = $currentCoreResult.selection.worker
+            adapter = $currentCoreResult.selection.adapter
+            model = $currentCoreResult.selection.model
+            childExitCode = (Get-AiwProperty `
+                -Object $nativeResult `
+                -Name 'ChildExitCodeOverride' `
+                -DefaultValue $nativeResult.ExitCode)
+            failureKind = $failureKind
+            timedOut = $nativeResult.TimedOut
+            readTimedOut = $nativeResult.ReadTimedOut
+            outputLimitExceeded = (Get-AiwProperty -Object $nativeResult -Name 'OutputLimitExceeded' -DefaultValue $false)
+            terminationSucceeded = $nativeResult.TerminationSucceeded
+            containmentApplied = (Get-AiwProperty -Object $nativeResult -Name 'ContainmentApplied' -DefaultValue $false)
+            treeTerminationConfirmed = (Get-AiwProperty -Object $nativeResult -Name 'TreeTerminationConfirmed' -DefaultValue $false)
+            cleanupFailed = (Get-AiwProperty -Object $nativeResult -Name 'CleanupFailed' -DefaultValue $false)
+            durationMs = $nativeResult.DurationMs
+            diagnostics = Get-PublicWorkerDiagnostics -Result $nativeResult
+        }
+        if ($nativeResult.ExitCode -eq 0) {
+            $stopReason = 'success'
+            break
+        }
+        $stopReason = Get-AiwFallbackStopReason `
+            -Policy $currentCoreResult.fallbackPolicy `
+            -Request $Request `
+            -NativeResult $nativeResult `
+            -FailureKind $failureKind `
+            -AttemptCount $attempts.Count `
+            -RemainingMilliseconds ($totalTimeoutMilliseconds - $RunStopwatch.ElapsedMilliseconds)
+        if ($null -ne $stopReason) { break }
+        if ($attempts.Count -ge $Dispatch.stages.Count) {
+            $stopReason = $preview.fallback.stopReason
+            $blockedBy = $preview.fallback.blockedBy
+        }
+    }
+    $runStopwatch.Stop()
+    if ($null -eq $nativeResult) {
+        $nativeResult = [pscustomobject]@{
+            ExitCode = 124
+            StandardOutput = ''
+            StandardError = ''
+            TimedOut = $true
+            ReadTimedOut = $false
+            OutputLimitExceeded = $false
+            DurationMs = [int64]$runStopwatch.ElapsedMilliseconds
+            TerminationSucceeded = $false
+            ContainmentApplied = $false
+            TreeTerminationConfirmed = $false
+        }
+        $failureKind = 'timeout'
+    }
+
+    $publicExitCode = if ($nativeResult.ExitCode -eq 0) {
+        0
+    } elseif ($nativeResult.TimedOut) {
+        124
+    } elseif ($nativeResult.ReadTimedOut) {
+        125
+    } else {
+        1
+    }
+    $runResult = [pscustomobject]@{
+        schemaVersion = 2
+        productVersion = $script:AiwVersion
+        ok = ($nativeResult.ExitCode -eq 0)
+        command = 'run'
+        request = $preview.request
+        planId = $preview.planId
+        resolvedRoute = $preview.resolvedRoute
+        fallback = [pscustomobject]@{
+            stopReason = $stopReason
+            blockedBy = $blockedBy
+        }
+        selection = $currentCoreResult.selection
+        exitCode = $publicExitCode
+        timedOut = $nativeResult.TimedOut
+        readTimedOut = $nativeResult.ReadTimedOut
+        outputLimitExceeded = (Get-AiwProperty -Object $nativeResult -Name 'OutputLimitExceeded' -DefaultValue $false)
+        cleanupFailed = (Get-AiwProperty -Object $nativeResult -Name 'CleanupFailed' -DefaultValue $false)
+        terminationSucceeded = $nativeResult.TerminationSucceeded
+        containmentApplied = (Get-AiwProperty -Object $nativeResult -Name 'ContainmentApplied' -DefaultValue $false)
+        treeTerminationConfirmed = (Get-AiwProperty -Object $nativeResult -Name 'TreeTerminationConfirmed' -DefaultValue $false)
+        durationMs = [int64]$runStopwatch.ElapsedMilliseconds
+        failureKind = $failureKind
+        skipped = @($preview.skipped)
+        attempts = @($attempts)
+        output = Convert-AiwRunOutput -Text ([string]$nativeResult.StandardOutput)
+        error = if ($nativeResult.ExitCode -eq 0) {
+            $null
+        } else {
+            [pscustomobject]@{
+                code = $failureKind.ToUpperInvariant()
+                phase = (Get-AiwProperty `
+                    -Object $nativeResult `
+                    -Name 'FailurePhaseOverride' `
+                    -DefaultValue 'execution')
+                message = if ([bool](Get-AiwProperty `
+                    -Object $nativeResult `
+                    -Name 'CleanupFailed' `
+                    -DefaultValue $false)) {
+                    'Worker cleanup failed.'
+                } else {
+                    'Worker execution failed.'
+                }
+            }
+        }
+        diagnostics = Get-PublicWorkerDiagnostics -Result $nativeResult
+        warnings = @()
+    }
+    return [pscustomobject]@{
+        result = $runResult
+        standardOutput = $nativeResult.StandardOutput
+    }
 }
 
 function New-AiwPublicRunFailure {
@@ -2361,6 +2558,7 @@ function New-AiwPublicRunFailure {
 function Write-AiwPublicRunFailure {
     param([Parameter(Mandatory)][object]$Result)
 
+    if ($Command -eq 'plan') { $Result.command = 'plan' }
     if ($Json) {
         ConvertTo-Json -InputObject $Result -Depth 20
     } else {
@@ -2369,11 +2567,16 @@ function Write-AiwPublicRunFailure {
     exit [int]$Result.exitCode
 }
 
+if ($PSBoundParameters.ContainsKey('ExpectedPlanId') -and $Command -ne 'run') {
+    throw '-ExpectedPlanId applies only to run.'
+}
+
 if ($MyInvocation.InvocationName -ne '.' -and (
-    $Command -in @('catalog', 'config', 'run') -or
+    $Command -in @('catalog', 'config', 'plan', 'run') -or
     ($OutputSchema -eq 2 -and $Command -in @('status', 'doctor'))
 )) {
     try {
+        if ($null -eq $RequireCapability) { $RequireCapability = @() }
         $publicRunRequest = [pscustomobject]@{
             worker = $Worker
             profile = $Profile
@@ -2381,7 +2584,17 @@ if ($MyInvocation.InvocationName -ne '.' -and (
             mode = $Mode
             requiredCapabilities = @($RequireCapability)
         }
-        if ($Command -eq 'run' -and (
+        if ($Command -eq 'plan' -and (
+            $PSBoundParameters.ContainsKey('Prompt') -or $PSBoundParameters.ContainsKey('PromptFile')
+        )) {
+            $unexpectedPrompt = New-AiwPublicRunFailure `
+                -Request $publicRunRequest `
+                -Code 'PLAN_PROMPT_FORBIDDEN' `
+                -FailureKind 'invalid_request' `
+                -Message 'Plan accepts routing options only. Supply the work order to run.'
+            Write-AiwPublicRunFailure -Result $unexpectedPrompt
+        }
+        if ($Command -in @('run', 'plan') -and (
             -not [string]::IsNullOrWhiteSpace($Model) -or
             -not [string]::IsNullOrWhiteSpace($GoogleModel) -or
             -not [string]::IsNullOrWhiteSpace($AgentModel)
@@ -2393,7 +2606,7 @@ if ($MyInvocation.InvocationName -ne '.' -and (
                 -Message 'Schema v2 worker models are fixed by configuration.'
             Write-AiwPublicRunFailure -Result $modelOverrideFailure
         }
-        if ($Command -eq 'run' -and $MaxPromptBytes -gt 1048576) {
+        if ($Command -in @('run', 'plan') -and $MaxPromptBytes -gt 1048576) {
             $promptLimitFailure = New-AiwPublicRunFailure `
                 -Request $publicRunRequest `
                 -Code 'PROMPT_INVALID' `
@@ -2438,26 +2651,25 @@ if ($MyInvocation.InvocationName -ne '.' -and (
                     -Message 'The requested working directory is invalid.'
                 Write-AiwPublicRunFailure -Result $workDirectoryFailure
             }
-            try {
-                $promptText = Resolve-PromptText -InlinePrompt $Prompt -FilePath $PromptFile
-            } catch {
-                $promptFailure = New-AiwPublicRunFailure `
-                    -Request $publicRunRequest `
-                    -Code 'PROMPT_INVALID' `
-                    -FailureKind 'invalid_request' `
-                    -Message 'The work order is missing, invalid, or exceeds the configured limit.'
-                Write-AiwPublicRunFailure -Result $promptFailure
-            }
-            if ([string]::IsNullOrWhiteSpace($promptText)) {
-                $promptFailure = New-AiwPublicRunFailure `
-                    -Request $publicRunRequest `
-                    -Code 'PROMPT_INVALID' `
-                    -FailureKind 'invalid_request' `
-                    -Message 'The work order is missing, invalid, or exceeds the configured limit.'
-                Write-AiwPublicRunFailure -Result $promptFailure
+            $promptText = $null
+            if ($Command -eq 'run') {
+                try {
+                    $promptText = Resolve-PromptText -InlinePrompt $Prompt -FilePath $PromptFile
+                } catch {
+                    $promptText = $null
+                }
+                if ([string]::IsNullOrWhiteSpace($promptText)) {
+                    $promptFailure = New-AiwPublicRunFailure `
+                        -Request $publicRunRequest `
+                        -Code 'PROMPT_INVALID' `
+                        -FailureKind 'invalid_request' `
+                        -Message 'The work order is missing, invalid, or exceeds the configured limit.'
+                    Write-AiwPublicRunFailure -Result $promptFailure
+                }
             }
             [pscustomobject]@{
-                command = 'run.plan'
+                command = 'dispatch.plan'
+                productVersion = $script:AiwVersion
                 configPath = [string]$coreConfigPath
                 worker = $Worker
                 profile = $Profile
@@ -2481,168 +2693,54 @@ if ($MyInvocation.InvocationName -ne '.' -and (
             -Name productVersion `
             -Value $script:AiwVersion `
             -Force
-        if ($Command -eq 'run' -and $coreResult.ok) {
-            $totalTimeoutMilliseconds = [int64]$TimeoutSeconds * 1000
-            $attempts = @()
-            $allSkipped = @($coreResult.skipped)
-            $excludedWorkers = @()
-            $currentCoreResult = $coreResult
-            $nativeResult = $null
-            $failureKind = $null
-            while ($attempts.Count -lt [int]$coreResult.fallbackPolicy.maxAttempts) {
-                $remainingMilliseconds = $totalTimeoutMilliseconds - $runStopwatch.ElapsedMilliseconds
-                if ($remainingMilliseconds -le 0) {
-                    break
-                }
-                $boundedRemainingMilliseconds = [int][Math]::Min(
-                    [int]::MaxValue,
-                    $remainingMilliseconds
-                )
-                $nativeResult = Invoke-AiwPlannedWorker `
-                    -Plan $currentCoreResult.plan `
-                    -TimeoutSeconds $TimeoutSeconds `
-                    -TimeoutMilliseconds $boundedRemainingMilliseconds
-                $failureKind = Get-WorkerFailureKind -Result $nativeResult
-                $attempts += [pscustomobject]@{
-                    worker = $currentCoreResult.selection.worker
-                    adapter = $currentCoreResult.selection.adapter
-                    model = $currentCoreResult.selection.model
-                    childExitCode = (Get-AiwProperty `
-                        -Object $nativeResult `
-                        -Name 'ChildExitCodeOverride' `
-                        -DefaultValue $nativeResult.ExitCode)
-                    failureKind = $failureKind
-                    timedOut = $nativeResult.TimedOut
-                    readTimedOut = $nativeResult.ReadTimedOut
-                    outputLimitExceeded = (Get-AiwProperty -Object $nativeResult -Name 'OutputLimitExceeded' -DefaultValue $false)
-                    terminationSucceeded = $nativeResult.TerminationSucceeded
-                    containmentApplied = (Get-AiwProperty -Object $nativeResult -Name 'ContainmentApplied' -DefaultValue $false)
-                    treeTerminationConfirmed = (Get-AiwProperty -Object $nativeResult -Name 'TreeTerminationConfirmed' -DefaultValue $false)
-                    cleanupFailed = (Get-AiwProperty -Object $nativeResult -Name 'CleanupFailed' -DefaultValue $false)
-                    durationMs = $nativeResult.DurationMs
-                    diagnostics = Get-PublicWorkerDiagnostics -Result $nativeResult
-                }
-                if ($nativeResult.ExitCode -eq 0) {
-                    break
-                }
-
-                $remainingMilliseconds = $totalTimeoutMilliseconds - $runStopwatch.ElapsedMilliseconds
-                if (-not (Test-AiwFallbackAllowed `
-                    -Policy $coreResult.fallbackPolicy `
-                    -Request $coreRequest `
-                    -NativeResult $nativeResult `
-                    -FailureKind $failureKind `
-                    -AttemptCount $attempts.Count `
-                    -RemainingMilliseconds $remainingMilliseconds)) {
-                    break
-                }
-
-                $excludedWorkers += [string]$currentCoreResult.selection.worker
-                $coreRequest | Add-Member `
-                    -MemberType NoteProperty `
-                    -Name excludedWorkers `
-                    -Value @($excludedWorkers) `
-                    -Force
-                $nextCoreResult = Invoke-AiwCore -Request $coreRequest
-                if (-not $nextCoreResult.ok) {
-                    break
-                }
-                foreach ($skip in @($nextCoreResult.skipped)) {
-                    $alreadyReported = @(
-                        $allSkipped |
-                            Where-Object {
-                                $_.worker -eq $skip.worker -and
-                                $_.reason -eq $skip.reason
-                            }
-                    ).Count -gt 0
-                    if (-not $alreadyReported) {
-                        $allSkipped += $skip
-                    }
-                }
-                $currentCoreResult = $nextCoreResult
-            }
-            $runStopwatch.Stop()
-            if ($null -eq $nativeResult) {
-                $nativeResult = [pscustomobject]@{
-                    ExitCode = 124
-                    StandardOutput = ''
-                    StandardError = ''
-                    TimedOut = $true
-                    ReadTimedOut = $false
-                    OutputLimitExceeded = $false
-                    DurationMs = [int64]$runStopwatch.ElapsedMilliseconds
-                    TerminationSucceeded = $true
-                    ContainmentApplied = $true
-                    TreeTerminationConfirmed = $true
-                }
-                $failureKind = 'timeout'
-            }
-
-            $publicExitCode = if ($nativeResult.ExitCode -eq 0) {
-                0
-            } elseif ($nativeResult.TimedOut) {
-                124
-            } elseif ($nativeResult.ReadTimedOut) {
-                125
+        if ($Command -eq 'plan') {
+            if ($coreResult.ok) {
+                $coreResult = $coreResult.preview
             } else {
-                1
+                $coreResult.command = 'plan'
             }
-            $runResult = [pscustomobject]@{
-                schemaVersion = 2
-                productVersion = $script:AiwVersion
-                ok = ($nativeResult.ExitCode -eq 0)
-                command = 'run'
-                request = $coreResult.request
-                selection = $currentCoreResult.selection
-                exitCode = $publicExitCode
-                timedOut = $nativeResult.TimedOut
-                readTimedOut = $nativeResult.ReadTimedOut
-                outputLimitExceeded = (Get-AiwProperty -Object $nativeResult -Name 'OutputLimitExceeded' -DefaultValue $false)
-                cleanupFailed = (Get-AiwProperty -Object $nativeResult -Name 'CleanupFailed' -DefaultValue $false)
-                terminationSucceeded = $nativeResult.TerminationSucceeded
-                containmentApplied = (Get-AiwProperty -Object $nativeResult -Name 'ContainmentApplied' -DefaultValue $false)
-                treeTerminationConfirmed = (Get-AiwProperty -Object $nativeResult -Name 'TreeTerminationConfirmed' -DefaultValue $false)
-                durationMs = [int64]$runStopwatch.ElapsedMilliseconds
-                failureKind = $failureKind
-                skipped = @($allSkipped)
-                attempts = @($attempts)
-                output = Convert-OutputValue -Text ([string]$nativeResult.StandardOutput)
-                error = if ($nativeResult.ExitCode -eq 0) {
-                    $null
-                } else {
-                    [pscustomobject]@{
-                        code = $failureKind.ToUpperInvariant()
-                        phase = (Get-AiwProperty `
-                            -Object $nativeResult `
-                            -Name 'FailurePhaseOverride' `
-                            -DefaultValue 'execution')
-                        message = if ([bool](Get-AiwProperty `
-                            -Object $nativeResult `
-                            -Name 'CleanupFailed' `
-                            -DefaultValue $false)) {
-                            'Worker cleanup failed.'
-                        } else {
-                            'Worker execution failed.'
-                        }
-                    }
-                }
-                diagnostics = Get-PublicWorkerDiagnostics -Result $nativeResult
-                warnings = @()
+        } elseif ($Command -eq 'run' -and $coreResult.ok) {
+            if ($PSBoundParameters.ContainsKey('ExpectedPlanId') -and
+                -not [string]::Equals($ExpectedPlanId, $coreResult.preview.planId, [StringComparison]::Ordinal)) {
+                $stale = New-AiwPublicRunFailure `
+                    -Request $publicRunRequest `
+                    -Code 'PLAN_CHANGED' `
+                    -FailureKind 'plan_changed' `
+                    -Message 'Run plan again and review the new selection before dispatch.'
+                Write-AiwPublicRunFailure -Result $stale
             }
+            $outcome = Invoke-AiwDispatch -Dispatch $coreResult -Request $coreRequest -RunStopwatch $runStopwatch
+            $runResult = $outcome.result
             if ($Json) {
                 ConvertTo-Json -InputObject $runResult -Depth 20
             } else {
-                if (-not [string]::IsNullOrWhiteSpace([string]$nativeResult.StandardOutput)) {
-                    Write-Output $nativeResult.StandardOutput
+                if (-not [string]::IsNullOrWhiteSpace([string]$outcome.standardOutput)) {
+                    Write-Output $outcome.standardOutput
                 }
                 if (-not [string]::IsNullOrWhiteSpace([string]$runResult.diagnostics)) {
                     Write-Warning $runResult.diagnostics
                 }
             }
-            exit $publicExitCode
+            exit $runResult.exitCode
         }
         if ($Json) {
             ConvertTo-Json -InputObject $coreResult -Depth 20
+        } elseif ($Command -in @('plan', 'run')) {
+            if ($coreResult.ok) {
+                Write-Output ('Plan {0}' -f $coreResult.planId)
+                if ($coreResult.selection.resolvedProfile) {
+                    Write-Output ('Profile {0} | Route {1}' -f $coreResult.selection.resolvedProfile, $coreResult.resolvedRoute)
+                }
+                Write-Output ('Mode {0} | {1}s | {2}' -f $Mode, $TimeoutSeconds, ($coreResult.request.requiredCapabilities -join ', '))
+                $coreResult.candidates | Format-Table worker, adapter, model, promptTransport -AutoSize
+                Write-Output ('Fallback on [{0}] | stop {1} {2}' -f (
+                    $coreResult.fallback.on -join ', '), $coreResult.fallback.stopReason, $coreResult.fallback.blockedBy)
+            } else {
+                Write-Error ('{0} - {1}' -f $coreResult.error.code, $coreResult.error.message) -ErrorAction Continue
+            }
+            if ($coreResult.skipped.Count -gt 0) {
+                $coreResult.skipped | Format-Table worker, reason, missingCapabilities -AutoSize
+            }
         } elseif ($Command -eq 'config') {
             if ($coreResult.ok) {
                 if ($Action -eq 'migrate') {
@@ -2664,7 +2762,7 @@ if ($MyInvocation.InvocationName -ne '.' -and (
         }
         exit [int]$coreResult.exitCode
     } catch {
-        if ($Command -eq 'run') {
+        if ($Command -in @('run', 'plan')) {
             $wrapperFailure = New-AiwPublicRunFailure `
                 -Request $publicRunRequest `
                 -Code 'WRAPPER_ERROR' `
