@@ -145,12 +145,29 @@ exit 7
     Assert-Plan (-not (Test-Path -LiteralPath $marker)) 'A preview or failed preflight started a child'
     Write-Output 'PASS offline selection, bounded fallback, private projection and drift guard'
 
+    # Exercise the exact serialization boundary before testing process launch.
+    # A successful recovery must retain both the outer and inner array shapes.
+    foreach ($sample in @('[]', '["recovered"]', '[null]', '[[1]]', '[1,2]', '[{"id":1}]')) {
+        $wireResult = [pscustomobject]@{output = (New-AiwRunOutputField -Text $sample).value}
+        Assert-Plan ($wireResult.output -is [array]) "Decoder lost array shape for fixture $sample"
+        $wire = ConvertTo-Json -InputObject $wireResult -Depth 20 -Compress
+        Assert-Plan ($wire -ceq ('{"output":' + $sample + '}')) "Serialized array shape changed for fixture $sample"
+        $readBack = ConvertFrom-Json -InputObject $wire
+        Assert-Plan ($readBack.output -is [array]) "Envelope parsing lost array shape for fixture $sample"
+    }
+    $trailing = '[1],"other":[2]'
+    Assert-Plan ((New-AiwRunOutputField -Text $trailing).value -ceq $trailing) 'Malformed array was decoded'
+    Write-Output 'PASS array decoding, schema serialization and readback'
+
     if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
         # A real Job Object fixture edits the config after launch. The second
         # process must still match the original preview and receive no stderr.
         $live = Invoke-Checked { & $launcher run -ConfigPath $policyPath -ExpectedPlanId $preview.planId -Prompt never-print -Json }
         Assert-Plan ($live.planId -ceq $preview.planId -and $live.attempts.Count -eq 2) 'Windows dispatch diverged from preview'
-        Assert-Plan ($live.selection.worker -eq 'second' -and $live.output -is [array] -and $live.output[0] -eq 'recovered') 'Windows recovery failed'
+        Assert-Plan ($live.selection.worker -eq 'second') 'Windows recovery selected the wrong worker'
+        Assert-Plan ($live.output -is [array]) 'Windows recovery lost the JSON array boundary'
+        Assert-Plan ($live.output.Count -eq 1) 'Windows recovery returned the wrong item count'
+        Assert-Plan ($live.output[0] -ceq 'recovered') 'Windows recovery changed the item value'
         Assert-Plan ($live.attempts[0].childExitCode -eq 7 -and $live.attempts[0].diagnostics) 'Child evidence missing'
         Assert-Plan ([IO.File]::ReadAllText($policyPath) -eq '{}') 'Fixture did not change the on-disk config'
         [IO.File]::WriteAllText($policyPath, $originalPolicy)
@@ -235,8 +252,8 @@ exit 7
     $clock | Add-Member -MemberType ScriptMethod -Name Stop -Value {}
     $expired = (Invoke-AiwDispatch -Dispatch $dispatch -Request $request -RunStopwatch $clock).result
     Assert-Plan ($expired.exitCode -eq 124 -and $expired.attempts.Count -eq 0 -and -not $expired.containmentApplied) 'Expired budget fabricated a launch'
-    Assert-Plan ((Convert-AiwRunOutput -Text '[]') -is [array]) 'Empty JSON array lost its shape'
-    Assert-Plan ((Convert-AiwRunOutput -Text '[incomplete') -ceq '[incomplete') 'Raw text changed'
+    Assert-Plan ((New-AiwRunOutputField -Text '[]').value -is [array]) 'Empty JSON array lost its shape'
+    Assert-Plan ((New-AiwRunOutputField -Text '[incomplete').value -ceq '[incomplete') 'Raw text changed'
     Write-Output "PASS simulated deadlines, disappearance, permissions and recovery ($script:checks assertions total)"
 } finally {
     foreach ($name in $previous.Keys) {

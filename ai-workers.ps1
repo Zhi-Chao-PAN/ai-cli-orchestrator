@@ -408,22 +408,27 @@ function Convert-OutputValue {
     }
 }
 
-function Convert-AiwRunOutput {
+function New-AiwRunOutputField {
     param([string]$Text)
 
-    # Preserve the array boundary even for zero or one result. PowerShell 7
-    # enumerates arrays by default, unlike Windows PowerShell 5.1.
+    # Decode arrays as a nested property. Neither host can enumerate the
+    # array as pipeline output or add wrapper metadata to its JSON elements.
+    # A fresh property name prevents malformed text supplying a duplicate key.
     if ($Text.TrimStart().StartsWith('[')) {
         try {
-            if ($PSVersionTable.PSVersion.Major -ge 7) {
-                return ,(ConvertFrom-Json -InputObject $Text -NoEnumerate)
+            $key = 'items' + [guid]::NewGuid().ToString('N')
+            $container = ConvertFrom-Json -InputObject ('{"' + $key + '":' + $Text + '}') -ErrorAction Stop
+            $properties = @($container.PSObject.Properties)
+            if ($properties.Count -eq 1 -and $properties[0].Name -ceq $key -and
+                $properties[0].Value -is [array]) {
+                return [pscustomobject]@{ value = $properties[0].Value }
             }
-            return ,(ConvertFrom-Json -InputObject $Text)
         } catch {
-            return $Text
+            # Preserve malformed provider output as text.
         }
+        return [pscustomobject]@{ value = $Text }
     }
-    return Convert-OutputValue -Text $Text
+    return [pscustomobject]@{ value = Convert-OutputValue -Text $Text }
 }
 
 function Get-SanitizedDiagnostics {
@@ -2485,7 +2490,7 @@ function Invoke-AiwDispatch {
         failureKind = $failureKind
         skipped = @($preview.skipped)
         attempts = @($attempts)
-        output = Convert-AiwRunOutput -Text ([string]$nativeResult.StandardOutput)
+        output = (New-AiwRunOutputField -Text ([string]$nativeResult.StandardOutput)).value
         error = if ($nativeResult.ExitCode -eq 0) {
             $null
         } else {
